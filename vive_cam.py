@@ -18,35 +18,53 @@ Keys, in the terminal:
     P                       open / close the preview window on the laptop screen
     Q                       quit
 
-The saved view and camera live in ~/.config/vivecam/view.json. Options given on the
-command line take precedence over it.
+The saved view and camera live in ~/.config/vivecam/view.json (Windows:
+%APPDATA%\\vivecam\\view.json). Options given on the command line take precedence over it.
 
 Needs OpenCV. To install it inside this project:
     python3 -m venv .venv && .venv/bin/pip install opencv-python-headless
+Windows:
+    py -3 -m venv .venv && .venv\\Scripts\\pip install opencv-python-headless
+
+Windows: the headset must be a monitor of the desktop, so SteamVR must be
+closed and its Direct Display Mode off. vive_cam refuses to start while
+SteamVR runs, and steps aside if SteamVR starts. If Direct Display Mode is
+on, vive_cam has SteamVR turn it off at the start and on again at the end
+(about 15 s each; --keep-direct-mode to skip). See vivecam_mode.py.
 """
 
 import argparse
 import json
 import os
-import select
 import shutil
 import subprocess
 import sys
-import termios
 import threading
 import time
-import tty
 from pathlib import Path
+
+import vive_platform
+from vive_platform import WINDOWS
+
+VENV_PYTHON = Path(__file__).resolve().parent / ".venv" / (
+    "Scripts/python.exe" if WINDOWS else "bin/python")
 
 try:
     import cv2
     import numpy as np
 except ImportError:
-    venv = Path(__file__).resolve().parent / ".venv"
-    if Path(sys.prefix) == venv or not (venv / "bin/python").exists():
-        sys.exit("error: OpenCV is missing. Run:\n"
-                 "  python3 -m venv .venv && .venv/bin/pip install opencv-python-headless")
-    os.execv(venv / "bin/python", [str(venv / "bin/python"), __file__, *sys.argv[1:]])
+    venv = VENV_PYTHON.parent.parent
+    if Path(sys.prefix).resolve() == venv or not VENV_PYTHON.exists():
+        sys.exit("error: OpenCV is missing. Run:\n" + (
+            "  py -3 -m venv .venv && .venv\\Scripts\\pip install opencv-python-headless"
+            if WINDOWS else
+            "  python3 -m venv .venv && .venv/bin/pip install opencv-python-headless"))
+    if WINDOWS:
+        # No exec on Windows: run the project's Python as a child, in this console.
+        import signal
+        signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C is for the child
+        sys.exit(subprocess.call([str(VENV_PYTHON), __file__, *sys.argv[1:]]))
+    os.execv(VENV_PYTHON, [str(VENV_PYTHON), __file__, *sys.argv[1:]])
 
 import ct_serial
 import preview_window
@@ -95,7 +113,7 @@ class View:
         return f"--zoom {self.zoom:.2f} --left {self.left} --right {self.right}"
 
 
-CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "vivecam/view.json"
+CONFIG = vive_platform.config_dir() / "view.json"
 
 
 def load_config():
@@ -296,26 +314,18 @@ class Link:
             self.device = None
 
 
-def read_keys():
-    """Return the keys typed since the last call, without waiting."""
-    if not select.select([sys.stdin], [], [], 0)[0]:
-        return []
-    data = os.read(sys.stdin.fileno(), 256).lower().replace(b"\x1bo", b"\x1b[")
-    keys = []
-    while data:
-        size = 3 if data.startswith(b"\x1b[") else 1
-        # Arrow keys were lowercased with the letters; restore their final byte.
-        keys.append(data[:size].upper() if size == 3 else data[:size])
-        data = data[size:]
-    return keys
-
-
-DEFAULT_CAMERA = "/dev/video0"
+DEFAULT_CAMERA = "0" if WINDOWS else "/dev/video0"
 V4L = Path("/sys/class/video4linux")
 
 
 def list_cameras():
-    """Return [(/dev path, name)] of capture devices, skipping metadata nodes."""
+    """Return [(/dev path, name)] of capture devices, skipping metadata nodes.
+
+    Windows: [(index, name)], the index being OpenCV's DirectShow number.
+    """
+    if WINDOWS:
+        import win_cameras
+        return [(str(i), name) for i, name in enumerate(win_cameras.list_cameras())]
     found = []
     for node in sorted(V4L.glob("video*"), key=lambda n: int(n.name[5:])):
         try:
@@ -328,7 +338,19 @@ def list_cameras():
 
 
 def find_camera(spec):
-    """Turn "/dev/videoN", "N" or part of a device name into a /dev path."""
+    """Turn "/dev/videoN", "N" or part of a device name into a /dev path.
+
+    Windows: "N" or part of a device name into a camera index (as text).
+    """
+    if WINDOWS:
+        if spec.isdigit():
+            return spec
+        cameras = list_cameras()
+        for index, name in cameras:
+            if spec.lower() in name.lower():
+                return index
+        listing = "\n".join(f"  {index}  {name}" for index, name in cameras) or "  none"
+        raise ViveError(f"no camera matches {spec!r}. Cameras:\n{listing}")
     if spec.startswith("/"):
         return spec
     if spec.isdigit():
@@ -347,10 +369,18 @@ def find_camera(spec):
 
 
 def open_camera(path):
-    camera = cv2.VideoCapture(path, cv2.CAP_V4L2)
+    if WINDOWS:
+        import win_cameras
+        count = len(win_cameras.list_cameras())
+        if int(path) >= count:  # checked here: OpenCV would only print a warning
+            raise ViveError(f"camera {path} not found ({count} camera(s); --list-cameras)")
+        # DirectShow: lower latency than Media Foundation, and settable formats.
+        camera = cv2.VideoCapture(int(path), cv2.CAP_DSHOW)
+    else:
+        camera = cv2.VideoCapture(path, cv2.CAP_V4L2)
     if not camera.isOpened():
         raise ViveError(f"cannot open camera {path}; is another program using it?")
-    camera.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"YUYV"))
+    camera.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*("YUY2" if WINDOWS else "YUYV")))
     camera.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
     camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
     # Keep only the newest image: with the default queue of several images,
@@ -364,7 +394,7 @@ def main():
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--camera", metavar="NAME",
-                        help="/dev/videoN, N, or part of the device name, e.g. macrosilicon "
+                        help="/dev/videoN (Linux), N, or part of the device name, e.g. macrosilicon "
                              f"(default: the saved one, else {DEFAULT_CAMERA}); W saves it too")
     parser.add_argument("--list-cameras", action="store_true",
                         help="list the cameras and capture devices, then quit")
@@ -401,7 +431,10 @@ def main():
                         help="draw into the visible buffer (may tear) instead of flipping two")
     parser.add_argument("--no-panel-refresh", action="store_true",
                         help="do not restart the laptop panel's output after the Vive starts "
-                             "or stops (it repairs a black or striped panel)")
+                             "or stops (it repairs a black or striped panel; Linux only)")
+    parser.add_argument("--keep-direct-mode", action="store_true",
+                        help="Windows: do not have SteamVR turn its Direct Display Mode off "
+                             "at the start and on again at the end")
     parser.add_argument("--threads", type=int, default=1,
                         help="CPU threads for drawing (default: 1, leaves a core free)")
     args = parser.parse_args()
@@ -410,6 +443,24 @@ def main():
         for path, name in list_cameras():
             print(f"{path}  {name}")
         return 0
+    if WINDOWS:
+        vive_platform.enable_terminal_colors()
+        if running := vive_platform.steamvr_running():
+            print(f"error: SteamVR is running ({', '.join(running)}): it owns the headset.\n"
+                  "Close SteamVR, then start vive_cam again. "
+                  "To see both modes: vivecam_mode.py status", file=sys.stderr)
+            return 1
+    direct_mode = None
+    if WINDOWS and not args.keep_direct_mode:
+        import steamvr_direct
+        direct_mode = steamvr_direct.DirectModeSession(log=note)
+        try:
+            direct_mode.begin()
+        except (ViveError, OSError) as error:
+            note(f"cannot turn SteamVR's Direct Display Mode off: {error}")
+        except KeyboardInterrupt:
+            print("\nInterrupted. If SteamVR stays in the wrong mode: vivecam_mode.py steamvr")
+            return 130
     saved, saved_camera = load_config()
     camera_spec = args.camera or saved_camera
     view = View(
@@ -420,7 +471,8 @@ def main():
     cv2.setNumThreads(args.threads)
     interval = 1 / args.fps if args.fps > 0 else 0
     next_draw = 0
-    terminal = termios.tcgetattr(sys.stdin) if sys.stdin.isatty() else None
+    keyboard = vive_platform.Keyboard()
+    terminal = keyboard.active
 
     def open_cam():
         path = find_camera(camera_spec)
@@ -441,10 +493,11 @@ def main():
         finally:
             lease.close()
 
-    panel = PanelRefresher(not args.no_panel_refresh)
+    # The panel problem is Linux's (Intel + Xorg); Windows has no such repair.
+    panel = PanelRefresher(not args.no_panel_refresh and not WINDOWS)
     camera = Link("camera", open_cam, lambda c: c.release())
     vive = Link("Vive", open_display, close_display)
-    imu = Link("IMU", vive_hid.open_imu, os.close) if args.imu_raw else None
+    imu = Link("IMU", vive_hid.open_imu, lambda d: d.close()) if args.imu_raw else None
     tracker = vive_orientation.ImuTracker(log=note).start() if args.imu else None
     serial = None
     if tracker and not args.no_serial:
@@ -452,7 +505,8 @@ def main():
                                     echo=(lambda line: note(f"ESP32: {line}"))
                                     if args.serial_echo else None).start()
     # Unread, the headset's status reports make it restart about every 30 s.
-    status = Link("headset status", vive_hid.open_status, os.close)
+    status = Link("headset status", vive_hid.open_status, lambda d: d.close())
+    steamvr_checked = 0
     imu_shown = 0
     preview, preview_wanted, preview_shown = None, args.preview, 0
     headset_seen, headset_checked = True, 0
@@ -463,7 +517,7 @@ def main():
         if terminal:
             print("Up/Down: zoom   Left/Right: move both   S/D: left eye   K/L: right eye   "
                   "W: save   R: reset   P: preview   Q: quit" + ("   C: center" if tracker else ""))
-            tty.setcbreak(sys.stdin)
+            keyboard.start()
         while args.seconds is None or start is None or time.monotonic() - start < args.seconds:
             new_image = False
             if cam := camera.get():
@@ -485,7 +539,7 @@ def main():
             if not new_image:
                 time.sleep(0.05)  # no camera: keep the keys and the reconnections going
 
-            keys = read_keys() if terminal else []
+            keys = keyboard.read_keys()
             if b"q" in keys:
                 break
             for key in keys:
@@ -547,7 +601,15 @@ def main():
                 except OSError as error:
                     status.fail(error)
             panel.poll()
+            if vive.device:
+                vive.device[1].pump()  # Windows: keep the headset window responding
             now = time.monotonic()
+            if WINDOWS and now - steamvr_checked > 2:
+                steamvr_checked = now
+                if running := vive_platform.steamvr_running():
+                    # SteamVR wants the headset: give everything back to it.
+                    note(f"SteamVR started ({', '.join(running)}): vive_cam stops")
+                    break
             if now - headset_checked > 0.5:
                 # The headset can restart by itself; its USB vanishes for a few
                 # seconds. The video output then needs a fresh start.
@@ -572,7 +634,7 @@ def main():
                     panel.schedule()
                     if start is None:
                         start = time.monotonic()
-                elif not args.no_flip:
+                elif not args.no_flip or display.always_present:
                     flipping = time.monotonic()
                     display.flip()
                     flipping = time.monotonic() - flipping
@@ -585,8 +647,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        if terminal:
-            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, terminal)
+        keyboard.restore()
         if preview:
             preview.close()
         if serial:
@@ -597,6 +658,16 @@ def main():
             if link:
                 link.close()
         vive_display.power_off_quietly()  # unfed screens would show noise
+        vive_display.restore_desktop()  # Windows: the desktop as it was found
+        if direct_mode and direct_mode.restore:
+            print("\nGiving the headset back to SteamVR (Direct Display Mode on)...", flush=True)
+            try:
+                direct_mode.end()
+            except (ViveError, OSError) as error:
+                note(f"cannot turn SteamVR's Direct Display Mode on again: {error}. "
+                     "Run: vivecam_mode.py steamvr")
+            except KeyboardInterrupt:
+                note("interrupted. To give the headset back to SteamVR: vivecam_mode.py steamvr")
         if panel.enabled:
             panel.schedule()  # stopping the Vive's signal can also break the panel
             print("\nRepairing the laptop panel...", flush=True)

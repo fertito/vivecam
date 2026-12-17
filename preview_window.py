@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""A small X11 window showing images, drawn with libxcb only (no GUI toolkit).
+"""A small window showing images: X11 with libxcb only, or Windows with GDI only.
 
-    ./preview_window.py             show /dev/video0 until the window is closed
+    ./preview_window.py             show /dev/video0 (Windows: camera 0) until closed
 
 The window can be resized; the image keeps its proportions, black around it.
 """
@@ -11,6 +11,8 @@ import sys
 
 import cv2
 import numpy as np
+
+from vive_platform import WINDOWS
 
 XCB_COPY_FROM_PARENT = 0
 XCB_WINDOW_CLASS_INPUT_OUTPUT = 1
@@ -31,7 +33,49 @@ class ScreenIterator(C.Structure):
     _fields_ = [("data", C.c_void_p), ("rem", C.c_int), ("index", C.c_int)]
 
 
-class PreviewWindow:
+def letterbox(frame, canvas):
+    """Scale a BGR image into the BGRA `canvas`, keeping its proportions."""
+    h, w = canvas.shape[:2]
+    fh, fw = frame.shape[:2]
+    scale = min(w / fw, h / fh)
+    sw, sh = max(1, int(fw * scale)), max(1, int(fh * scale))
+    x0, y0 = (w - sw) // 2, (h - sh) // 2
+    small = cv2.resize(frame, (sw, sh), interpolation=cv2.INTER_AREA)
+    canvas[y0:y0 + sh, x0:x0 + sw] = cv2.cvtColor(small, cv2.COLOR_BGR2BGRA)
+
+
+class WindowsPreview:
+    """A Windows window that shows BGR images. closed becomes True when the user closes it.
+
+    Keys typed in it count as typed in the terminal (vive_platform.Keyboard).
+    """
+
+    def __init__(self, title="vive_cam", width=320, height=240):
+        import win_window
+        self.window = win_window.Window(title, width=width, height=height)
+        self.canvas = None
+
+    @property
+    def closed(self):
+        return self.window.closed
+
+    def show(self, frame):
+        """Draw a BGR image, scaled to fit the window. Returns False once closed."""
+        import win_window
+        win_window.pump()
+        if self.closed:
+            return False
+        w, h = max(self.window.width, 1), max(self.window.height, 1)
+        if self.canvas is None or self.canvas.shape[:2] != (h, w):
+            self.canvas = np.zeros((h, w, 4), np.uint8)
+        letterbox(frame, self.canvas)
+        return self.window.show(self.canvas, w, h)
+
+    def close(self):
+        self.window.close()
+
+
+class X11Preview:
     """An X11 window that shows BGR images. closed becomes True when the user closes it."""
 
     def __init__(self, title="vive_cam", width=320, height=240):
@@ -122,12 +166,7 @@ class PreviewWindow:
         w, h = max(self.width, 1), max(self.height, 1)
         if self.canvas is None or self.canvas.shape[:2] != (h, w):
             self.canvas = np.zeros((h, w, 4), np.uint8)
-        fh, fw = frame.shape[:2]
-        scale = min(w / fw, h / fh)
-        sw, sh = max(1, int(fw * scale)), max(1, int(fh * scale))
-        x0, y0 = (w - sw) // 2, (h - sh) // 2
-        small = cv2.resize(frame, (sw, sh), interpolation=cv2.INTER_AREA)
-        self.canvas[y0:y0 + sh, x0:x0 + sw] = cv2.cvtColor(small, cv2.COLOR_BGR2BGRA)
+        letterbox(frame, self.canvas)
         # Requests are limited in size: send the image in bands of rows.
         rows = max(1, 60000 // w)
         for top in range(0, h, rows):
@@ -150,8 +189,15 @@ class PreviewWindow:
         self.closed = True
 
 
+PreviewWindow = WindowsPreview if WINDOWS else X11Preview
+
+
 def main():
-    camera = cv2.VideoCapture(sys.argv[1] if len(sys.argv) > 1 else "/dev/video0", cv2.CAP_V4L2)
+    if WINDOWS:
+        camera = cv2.VideoCapture(int(sys.argv[1]) if len(sys.argv) > 1 else 0, cv2.CAP_DSHOW)
+    else:
+        camera = cv2.VideoCapture(sys.argv[1] if len(sys.argv) > 1 else "/dev/video0",
+                                  cv2.CAP_V4L2)
     window = PreviewWindow("preview test")
     try:
         while True:

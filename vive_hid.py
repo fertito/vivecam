@@ -8,19 +8,26 @@
     ./vive_hid.py status        show USB, HID and video state
     ./vive_hid.py imu           print raw IMU values until Ctrl+C
 
-Uses the kernel hidraw interface directly, so only the standard library is needed.
+Linux: uses the kernel hidraw interface directly. Windows: uses hid.dll
+(vive_hid_win.py); no setup is needed there. Only the standard library either way.
 Packet layout from Monado (src/xrt/drivers/vive/vive_protocol.[ch], BSL-1.0).
 """
 
 import argparse
-import fcntl
 import os
-import select
 import struct
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+from vive_platform import WINDOWS
+
+if WINDOWS:
+    import vive_hid_win
+else:
+    import fcntl
+    import select
 
 MAINBOARD = (0x0BB4, 0x2C87)  # HTC: display power, IPD, proximity
 LIGHTHOUSE = (0x28DE, 0x2000)  # Valve: IMU and lighthouse sensors
@@ -64,19 +71,80 @@ def hid_feature_ioctl(nr, size):
     return (3 << 30) | (size << 16) | (ord("H") << 8) | nr
 
 
-def set_feature(fd, report):
-    fcntl.ioctl(fd, hid_feature_ioctl(0x06, len(report)), report)
+class LinuxHid:
+    """A hidraw node. read(timeout) returns one report, or None if none came."""
+
+    def __init__(self, fd, path):
+        self.fd, self.path = fd, path
+
+    def fileno(self):
+        return self.fd
+
+    def read(self, timeout=0):
+        if not select.select([self.fd], [], [], timeout)[0]:
+            return None
+        try:
+            return os.read(self.fd, 64)
+        except BlockingIOError:
+            return None
+
+    def set_feature(self, report):
+        fcntl.ioctl(self.fd, hid_feature_ioctl(0x06, len(report)), report)
+
+    def get_feature(self, report_id, size):
+        buf = bytearray(size)
+        buf[0] = report_id
+        count = fcntl.ioctl(self.fd, hid_feature_ioctl(0x07, size), buf)
+        return bytes(buf[:count])
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
 
 
-def get_feature(fd, report_id, size=REPORT_SIZE):
-    buf = bytearray(size)
-    buf[0] = report_id
-    count = fcntl.ioctl(fd, hid_feature_ioctl(0x07, size), buf)
-    return bytes(buf[:count])
+def set_feature(device, report):
+    device.set_feature(report)
+
+
+def get_feature(device, report_id, size=REPORT_SIZE):
+    return device.get_feature(report_id, size)
+
+
+def _open_linux(path, flags):
+    try:
+        return LinuxHid(os.open(path, flags | os.O_CLOEXEC), path)
+    except PermissionError:
+        raise ViveError(f"No permission to open {path}. Run: sudo ./vive_hid.py setup") from None
+
+
+def _open_windows(path, read=True, write=True):
+    try:
+        return vive_hid_win.HidDevice(path, read, write)
+    except PermissionError:
+        raise ViveError(f"Windows refused access to {path} "
+                        "(is another program holding it exclusively?)") from None
+
+
+def _pick_windows(ids, minimum_input=0, minimum_feature=0):
+    """On Windows: the interface-0 collection of `ids` with the largest reports
+    meeting the minimums, as (path, input length, feature length), or None."""
+    choices = [(path, inp, feat) for found, interface, path, inp, feat
+               in vive_hid_win.find_devices(DEVICES)
+               if found == ids and interface == 0
+               and inp >= minimum_input and feat >= minimum_feature]
+    return max(choices, key=lambda c: (c[2], c[1]) if minimum_feature else (c[1], c[2]),
+               default=None)
 
 
 def find_hidraw():
-    """Return [((vid, pid), interface number, /dev path)] for Vive devices."""
+    """Return [((vid, pid), interface number, device path)] for Vive devices.
+
+    On Windows, an interface can appear several times (one path per collection).
+    """
+    if WINDOWS:
+        return [(ids, interface, path) for ids, interface, path, _i, _f
+                in vive_hid_win.find_devices(DEVICES)]
     found = []
     for node in sorted(SYSFS.glob("class/hidraw/hidraw*")):
         try:
@@ -94,6 +162,10 @@ def find_hidraw():
 
 
 def find_mainboard():
+    if WINDOWS:
+        # The collection that takes the 64-byte power and info reports.
+        choice = _pick_windows(MAINBOARD, minimum_feature=REPORT_SIZE) or _pick_windows(MAINBOARD)
+        return choice and choice[0]
     for ids, interface, path in find_hidraw():
         if ids == MAINBOARD and interface == 0:
             return path
@@ -115,12 +187,9 @@ def open_mainboard(wait=False):
             "to this computer,\nand that the headset cable is in the link box. "
             "Then run: ./vive_hid.py status"
         )
-    try:
-        return os.open(path, os.O_RDWR | os.O_CLOEXEC), path
-    except PermissionError:
-        raise ViveError(
-            f"No permission to open {path}. Run: sudo ./vive_hid.py setup"
-        ) from None
+    if WINDOWS:
+        return _open_windows(path), path
+    return _open_linux(path, os.O_RDWR), path
 
 
 def open_status():
@@ -129,38 +198,69 @@ def open_status():
     Keep reading them with drain() while the headset is in use: left
     unread, the headset restarts itself about every 30 seconds.
     """
+    if WINDOWS:
+        choice = _pick_windows(MAINBOARD, minimum_input=1)
+        if choice is None:
+            raise ViveError("Vive mainboard (0bb4:2c87) not found")
+        return _open_windows(choice[0], write=False)
     path = find_mainboard()
     if path is None:
         raise ViveError("Vive mainboard (0bb4:2c87) not found")
-    return os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    return _open_linux(path, os.O_RDONLY | os.O_NONBLOCK)
 
 
-def drain(fd):
-    """Read and discard every report waiting on `fd`; return how many."""
+def drain(device):
+    """Read and discard every report waiting on `device`; return how many."""
     count = 0
-    while True:
-        try:
-            os.read(fd, 64)
-        except BlockingIOError:
-            return count
+    while device.read(0) is not None:
         count += 1
+    return count
 
 
 def open_imu():
     """Open the IMU (non-blocking) and start its reports."""
+    start = bytearray([0x04, 0, 0, 0, 0])
+    if WINDOWS:
+        return _open_imu_windows(start)
     path = next((p for ids, i, p in find_hidraw() if ids == LIGHTHOUSE and i == 0), None)
     if path is None:
         raise ViveError("Vive IMU (28de:2000) not found. Run: ./vive_hid.py status")
-    try:
-        fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
-    except PermissionError:
-        raise ViveError(f"No permission to open {path}. Run: sudo ./vive_hid.py setup") from None
+    device = _open_linux(path, os.O_RDWR | os.O_NONBLOCK)
     # Without this request (as Monado and OpenHMD send it), the device stays silent.
-    set_feature(fd, bytearray([0x04, 0, 0, 0, 0]))
-    return fd
+    try:
+        set_feature(device, start)
+    except BaseException:
+        device.close()
+        raise
+    return device
 
 
-def read_imu(fd):
+def _open_imu_windows(start):
+    # The collection that carries the 52-byte IMU reports (ID 0x20).
+    choice = _pick_windows(LIGHTHOUSE, minimum_input=52)
+    if choice is None:
+        raise ViveError("Vive IMU (28de:2000) not found. Run: vive_hid.py status")
+    device = _open_windows(choice[0])
+    try:
+        if device.feature_length:
+            device.set_feature(start)
+        else:
+            # The start request belongs to another collection of the same interface.
+            other = _pick_windows(LIGHTHOUSE, minimum_feature=len(start))
+            if other is None:
+                raise ViveError("cannot start the Vive IMU: no collection takes report 4")
+            sender = _open_windows(other[0], read=False)
+            try:
+                sender.set_feature(start)
+            finally:
+                sender.close()
+    except BaseException:
+        device.close()
+        raise
+    return device
+
+
+def read_imu(device):
     """Return the newest sample waiting (see IMU_SAMPLE), or None.
 
     Each report holds the last 3 samples; the newest has the highest
@@ -168,9 +268,8 @@ def read_imu(fd):
     """
     newest = None
     while True:
-        try:
-            data = os.read(fd, 64)
-        except BlockingIOError:
+        data = device.read(0)
+        if data is None:
             return newest
         if len(data) < 52 or data[0] != IMU_REPORT_ID:
             continue
@@ -189,9 +288,9 @@ def decode_edid_vendor(value):
     return "".join(chr(ord("@") + ((value >> shift) & 0x1F)) for shift in (10, 5, 0))
 
 
-def read_info(fd):
+def read_info(device):
     """Read the mainboard's description of its own display."""
-    report = get_feature(fd, REPORT_ID)
+    report = get_feature(device, REPORT_ID)
     if len(report) < 16:
         raise ViveError(f"short device info report ({len(report)} bytes)")
     _id, kind, length = struct.unpack_from("<BHB", report)
@@ -205,6 +304,10 @@ def read_info(fd):
 
 def video_outputs():
     """Yield (connector, EDID vendor, first mode) for connected outputs."""
+    if WINDOWS:
+        import vive_display_win
+        yield from vive_display_win.video_outputs()
+        return
     for connector in sorted(SYSFS.glob("class/drm/card*-*")):
         try:
             if (connector / "status").read_text().strip() != "connected":
@@ -220,6 +323,9 @@ def video_outputs():
 
 
 def cmd_setup(_args):
+    if WINDOWS:
+        print("Nothing to install on Windows: the Vive's HID devices need no setup.")
+        return
     if os.geteuid() != 0:
         raise ViveError("setup needs root. Run: sudo ./vive_hid.py setup")
     RULES_PATH.write_text(RULES)
@@ -233,23 +339,25 @@ def cmd_setup(_args):
 
 def cmd_power(args):
     on = args.command == "on"
-    fd, path = open_mainboard(wait=on and args.wait)
+    device, path = open_mainboard(wait=on and args.wait)
     try:
-        set_feature(fd, power_report(on))
+        set_feature(device, power_report(on))
     finally:
-        os.close(fd)
+        device.close()
     print(f"Power {args.command} command accepted by {path}.")
 
 
 def cmd_status(_args):
     nodes = find_hidraw()
-    if os.geteuid() == 0:
-        print("Running as root: the access column says nothing about your normal user.")
-    if not RULES_PATH.exists():
-        print("udev rule not installed. Run: sudo ./vive_hid.py setup")
+    if not WINDOWS:
+        if os.geteuid() == 0:
+            print("Running as root: the access column says nothing about your normal user.")
+        if not RULES_PATH.exists():
+            print("udev rule not installed. Run: sudo ./vive_hid.py setup")
     print("HID:")
     for ids, interface, path in nodes:
-        access = "ok" if os.access(path, os.R_OK | os.W_OK) else "NO PERMISSION"
+        access = _windows_access(path) if WINDOWS else (
+            "ok" if os.access(path, os.R_OK | os.W_OK) else "NO PERMISSION")
         print(f"  {path}  {ids[0]:04x}:{ids[1]:04x}  if{interface}  {DEVICES[ids]}  {access}")
     for ids, name in DEVICES.items():
         if not any(node[0] == ids for node in nodes):
@@ -257,11 +365,11 @@ def cmd_status(_args):
 
     if find_mainboard():
         try:
-            fd, _path = open_mainboard()
+            device, _path = open_mainboard()
             try:
-                vendor, product, firmware = read_info(fd)
+                vendor, product, firmware = read_info(device)
             finally:
-                os.close(fd)
+                device.close()
             print(f"  display: {vendor} 0x{product:04x}, firmware {firmware}")
         except (OSError, ViveError) as error:
             print(f"  display info unavailable: {error}")
@@ -272,18 +380,25 @@ def cmd_status(_args):
         print(f"  {name}  {vendor}  {mode}{note}")
 
 
+def _windows_access(path):
+    try:
+        vive_hid_win.HidDevice(path).close()
+        return "ok"
+    except OSError as error:
+        return f"cannot open ({error.strerror or error})"
+
+
 def cmd_imu(_args):
-    fd = open_imu()
+    device = open_imu()
     try:
         print("Raw IMU values (acceleration: 8192 = 1 g). Ctrl+C to stop.")
         while True:
-            select.select([fd], [], [], 1)
-            sample = read_imu(fd)
+            sample = read_imu(device)
             if sample:
                 print(f"\r{format_imu(sample)}", end="", flush=True)
             time.sleep(0.1)
     finally:
-        os.close(fd)
+        device.close()
         print()
 
 

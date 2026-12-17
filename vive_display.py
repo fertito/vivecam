@@ -8,11 +8,14 @@ Asks Xorg to lease the headset's output (RandR 1.6), then drives the leased
 output with kernel modesetting (KMS). The desktop stays on the other screens.
 Closing the lease, even by a crash, gives the output back to Xorg.
 Needs an Xorg session and only the standard library, libxcb and libxcb-randr.
+
+On Windows (vive_display_win.py), the headset is instead a monitor of the
+desktop, covered by a frameless window; SteamVR's Direct Display Mode must be
+off for Windows to show that monitor (see vivecam_mode.py).
 """
 
 import argparse
 import ctypes as C
-import fcntl
 import mmap
 import os
 import select
@@ -21,6 +24,10 @@ import sys
 import time
 
 import vive_hid
+from vive_platform import WINDOWS
+
+if not WINDOWS:
+    import fcntl
 
 # ---------------------------------------------------------------- X11 lease
 
@@ -166,6 +173,8 @@ class Display:
     enable_flip() adds a second one; after that, flip() shows what was drawn.
     """
 
+    always_present = False  # what is drawn shows without flip() (Windows: True)
+
     def __init__(self, fd, size=None):
         self.fd = fd
         self.crtc, self.connector = self._resources()
@@ -254,6 +263,9 @@ class Display:
         result = self._ioctl(0x3B, "<IIQq", self.crtc, 0, 0, 0)
         return result[2], result[3]
 
+    def pump(self):
+        """Nothing to do here (Windows: handles the window's messages)."""
+
     def close(self):
         self.pixels.close()
         if self.front:
@@ -268,11 +280,11 @@ def mode_name(mode):
 
 def power_on(on=True):
     """Ask the headset's mainboard to turn its display on (or off)."""
-    fd, _path = vive_hid.open_mainboard()
+    device, _path = vive_hid.open_mainboard()
     try:
-        vive_hid.set_feature(fd, vive_hid.power_report(on))
+        vive_hid.set_feature(device, vive_hid.power_report(on))
     finally:
-        os.close(fd)
+        device.close()
 
 
 def power_off_quietly():
@@ -291,6 +303,9 @@ def open_vive(size=None, timeout=10):
 
     `size` ("WxH") picks a video mode other than the headset's native one.
     """
+    if WINDOWS:
+        import vive_display_win
+        return vive_display_win.open_vive(size, timeout)
     power_on()
     lease = XLease()
     try:
@@ -344,6 +359,13 @@ def draw_pattern(display):
     display.pixels[: len(image)] = bytes(image)
 
 
+def restore_desktop():
+    """Windows: undo what open_vive() changed in the desktop. Linux: nothing."""
+    if WINDOWS:
+        import vive_display_win
+        vive_display_win.restore_desktop()
+
+
 def main():
     parser = argparse.ArgumentParser(description="Show a test pattern directly on an HTC Vive.")
     parser.add_argument("--seconds", type=float, help="stop after this long (default: until Ctrl+C)")
@@ -352,6 +374,12 @@ def main():
     parser.add_argument("--mode", metavar="WxH", help="video mode, e.g. 640x480 (default: native)")
     args = parser.parse_args()
     display = None
+    if WINDOWS:
+        import vive_platform
+        if running := vive_platform.steamvr_running():
+            print(f"error: SteamVR is running ({', '.join(running)}). Close it first.",
+                  file=sys.stderr)
+            return 1
     try:
         _lease, display = open_vive(args.mode)
         draw_pattern(display)
@@ -372,13 +400,16 @@ def main():
 
         status = vive_hid.open_status()  # read, or the headset restarts itself
         time.sleep(0.5)
-        first_frame, first_time = display.vblank()
+        first = display.vblank()  # None on Windows
         start = time.monotonic()
         while args.seconds is None or time.monotonic() - start < args.seconds:
             time.sleep(0.1)
+            display.pump()
             vive_hid.drain(status)
-        frame, stamp = display.vblank()
-        if stamp > first_time:
+        if first:
+            first_frame, first_time = first
+            frame, stamp = display.vblank()
+        if first and stamp > first_time:
             rate = (frame - first_frame) * 1e9 / (stamp - first_time)
             print(f"Measured refresh: {rate:.2f} Hz over {frame - first_frame} frames.")
     except (vive_hid.ViveError, OSError) as error:
@@ -390,6 +421,7 @@ def main():
         if display:
             display.close()
             power_off_quietly()
+        restore_desktop()
     return 0
 
 

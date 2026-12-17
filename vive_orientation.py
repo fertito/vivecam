@@ -8,7 +8,8 @@ Same method as camtrack (ref/fusion.py, ImuOrientationFilter, IMU-only mode):
     measured by the accelerometer, pulls roll and pitch to the true horizon.
   - The gyroscope's bias (its reading when still, which makes yaw drift) is
     measured at start, refined whenever the headset is put down, and saved
-    between sessions in ~/.config/vivecam/imu_bias.json.
+    between sessions in ~/.config/vivecam/imu_bias.json (Windows:
+    %APPDATA%\\vivecam\\imu_bias.json).
   - Nothing measures yaw itself (no magnetometer): center() makes the current
     direction straight ahead. Two centerings a minute or more apart, looking
     ahead each time, also correct the bias from the drift seen in between.
@@ -21,14 +22,12 @@ Angles in degrees, with camtrack's signs (ref/ctppm.h):
 
 import json
 import math
-import os
-import select
 import sys
 import threading
 import time
-from pathlib import Path
 
 import vive_hid
+import vive_platform
 from vive_hid import ViveError
 
 G = 9.80665
@@ -39,8 +38,7 @@ TICK_HZ = 48e6  # the IMU's sample clock
 # Vive, y and z point the other way (checked worn: level head = roll 0).
 AXES = (1, -1, -1)
 
-BIAS_FILE = (Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-             / "vivecam/imu_bias.json")
+BIAS_FILE = vive_platform.config_dir() / "imu_bias.json"
 
 
 # ------------------------------------------------------------------ quaternions
@@ -349,23 +347,21 @@ class ImuTracker:
             finally:
                 for handle in (fd, status):
                     if handle is not None:
-                        os.close(handle)
+                        handle.close()
 
     def _read(self, fd, status):
         last_seq = None
         while not self.stop_event.is_set():
-            if not select.select([fd], [], [], 0.5)[0]:
+            data = fd.read(0.5)
+            if data is None:
                 raise ViveError("no data")
             vive_hid.drain(status)
-            while True:
-                try:
-                    data = os.read(fd, 64)
-                except BlockingIOError:
-                    break
-                if len(data) < 52 or data[0] != vive_hid.IMU_REPORT_ID:
+            while data is not None:
+                report, data = data, fd.read(0)
+                if len(report) < 52 or report[0] != vive_hid.IMU_REPORT_ID:
                     continue
                 # Each report repeats the last 3 samples: keep the new ones, oldest first.
-                samples = [vive_hid.struct.unpack_from(vive_hid.IMU_SAMPLE, data, 1 + 17 * i)
+                samples = [vive_hid.struct.unpack_from(vive_hid.IMU_SAMPLE, report, 1 + 17 * i)
                            for i in range(3)]
                 if last_seq is None:
                     last_seq = (max(s[7] for s in samples) - 1) & 0xFF
@@ -385,20 +381,34 @@ class ImuTracker:
         return f"bias: {f.bias_source} ({f.rest_count} at rest){learned}"
 
 
+def _read_line_linux(keyboard):
+    """Linux: True if "c" + Enter was typed; `keyboard` empties once input closes."""
+    import select
+    if select.select(keyboard, [], [], 0.2)[0]:
+        line = sys.stdin.readline()
+        if not line:
+            keyboard.clear()  # input closed: stop watching it
+        return line.strip().lower() == "c"
+    if not keyboard:
+        time.sleep(0.2)
+    return False
+
+
 def main():
     tracker = ImuTracker().start()
     keyboard = [sys.stdin]
-    print("Hold the headset still for a moment. Type C + Enter to center, Ctrl+C to stop.")
+    keys = vive_platform.Keyboard() if vive_platform.WINDOWS else None
+    print("Hold the headset still for a moment. Type C" + ("" if keys else " + Enter")
+          + " to center, Ctrl+C to stop.")
     try:
         while True:
-            if select.select(keyboard, [], [], 0.2)[0]:
-                line = sys.stdin.readline()
-                if not line:
-                    keyboard = []  # input closed: stop watching it
-                elif line.strip().lower() == "c":
-                    tracker.filter.center()
-            elif not keyboard:
+            if keys:
                 time.sleep(0.2)
+                center = b"c" in keys.read_keys()
+            else:
+                center = _read_line_linux(keyboard)
+            if center:
+                tracker.filter.center()
             angles = tracker.filter.angles()
             text = ("" if angles is None else
                     "roll {:+6.1f}  pitch {:+6.1f}  yaw {:+6.1f}  ".format(*angles))
